@@ -14,21 +14,14 @@ import os
 from datetime import datetime
 from typing import Any
 
+from .backends.base import Backend, CorruptDeltaError, Head
+from .backends.file import FileBackend
 from .storage import (
-    FileLock, atomic_write_json, read_json,
-    snapshot_path, delta_path, meta_path, lock_path,
-    local_delta_path, ensure_dirs,
+    atomic_write_json, read_json, delta_path, local_delta_path, ensure_dirs,
 )
 
 logger = logging.getLogger(__name__)
 
-_EMPTY_META: dict = {
-    "current_version":             0,
-    "latest_snapshot_version":     0,
-    "latest_snapshot_index":       0,
-    "total_deltas_since_snapshot": 0,
-    "epoch":                       0,
-}
 
 
 # ════════════════════════════════════════════════════════════════
@@ -124,155 +117,143 @@ class Delta:
 
 class Store:
     """
-    Delta-CAS state store.
+    Delta-CAS state store: protocol logic on top of a pluggable Backend.
 
     Parameters
     ----------
-    state_dir             : shared directory for snapshots, deltas, meta
-    archive_dir           : per-agent local WAL archives
+    state_dir             : shared directory for the default FileBackend.
+                            Ignored when `backend` is given.
+    archive_dir           : per-agent local archives and WAL (always local files)
     snapshot_interval     : hard-cap compact every N deltas
-    circuit_breaker_ratio : compact when delta_bytes/snapshot_bytes >= ratio.
+    circuit_breaker_ratio : compact when cumulative delta bytes since the last
+                            snapshot / snapshot bytes >= ratio.
                             Set to None to disable. Default 0.8 (80%).
+    backend               : a delta_cas.backends.Backend. Defaults to
+                            FileBackend(state_dir).
+
+    Examples
+    --------
+    Store("./state")                                    # files, one machine
+    Store(backend=SQLiteBackend("./state.db"))          # SQLite, one machine
     """
 
-    def __init__(self, state_dir: str,
+    def __init__(self, state_dir: str | None = None,
                  archive_dir: str = "local_archive",
                  snapshot_interval: int = 20,
-                 circuit_breaker_ratio: float | None = 0.8) -> None:
-        self.state_dir             = state_dir
+                 circuit_breaker_ratio: float | None = 0.8,
+                 backend: Backend | None = None) -> None:
+        if backend is None:
+            if state_dir is None:
+                raise ValueError("Store needs either state_dir or backend")
+            backend = FileBackend(state_dir)
+        self.backend               = backend
+        self.state_dir             = getattr(backend, "state_dir", None)
         self.archive_dir           = archive_dir
         self.snapshot_interval     = snapshot_interval
         self.circuit_breaker_ratio = circuit_breaker_ratio
-        ensure_dirs(state_dir, archive_dir)
+        ensure_dirs(archive_dir)
 
-    # ── paths ─────────────────────────────────────────────────
+    def __repr__(self) -> str:
+        return f"Store({self.backend.describe()})"
 
-    def _snap_path(self, i: int) -> str:
-        return snapshot_path(self.state_dir, i)
+    # ── head ──────────────────────────────────────────────────
 
-    def _delta_path(self, v: int) -> str:
-        return delta_path(self.state_dir, v)
+    def head(self) -> Head:
+        """Current version and latest-snapshot pointer."""
+        return self.backend.head()
 
-    def _meta_path(self) -> str:
-        return meta_path(self.state_dir)
+    def now(self):
+        """The store's clock (see Backend.now)."""
+        return self.backend.now()
 
-    def _lock_path(self) -> str:
-        return lock_path(self.state_dir)
+    def _load_meta(self) -> dict:
+        """Head as a plain dict (kept for 0.3.x compatibility)."""
+        return self.backend.head().as_dict()
+
+    # ── local archive (per-agent, always on local disk) ───────
 
     def _local_delta(self, agent_id: str, version: int) -> str:
         return local_delta_path(self.archive_dir, agent_id, version)
 
-    # ── meta ──────────────────────────────────────────────────
-
-    def _load_meta(self) -> dict:
-        p = self._meta_path()
-        return read_json(p) if os.path.exists(p) else dict(_EMPTY_META)
-
-    def _save_meta(self, meta: dict) -> None:
-        atomic_write_json(self._meta_path(), meta)
-
-    # ── snapshots ─────────────────────────────────────────────
-
-    def _save_snapshot(self, snap: Snapshot, index: int) -> None:
-        atomic_write_json(self._snap_path(index), snap.to_dict())
-        logger.info(f"Snapshot S_{index} saved at v{snap.version}")
-
-    def _load_snapshot(self, index: int) -> Snapshot:
-        return Snapshot.from_dict(read_json(self._snap_path(index)))
-
-    # ── deltas ────────────────────────────────────────────────
-
-    def _save_delta(self, delta: Delta) -> None:
-        data = delta.to_dict()
-        with open(self._delta_path(delta.version), "w") as f:
-            json.dump(data, f, indent=2)
-        with open(self._local_delta(delta.agent_id, delta.version), "w") as f:
-            json.dump(data, f, indent=2)
-
-    def _load_delta(self, version: int) -> Delta:
-        return Delta.from_dict(read_json(self._delta_path(version)))
+    def _delta_path(self, version: int) -> str:
+        """File path of a shared delta. FileBackend only."""
+        if self.state_dir is None:
+            raise AttributeError("_delta_path is only available with FileBackend")
+        return delta_path(self.state_dir, version)
 
     # ── circuit breaker ───────────────────────────────────────
 
-    def _delta_ratio(self, changes: dict, meta: dict) -> float | None:
-        """delta_bytes / snapshot_bytes — None if unavailable or disabled."""
+    def _delta_ratio(self, head: Head) -> float | None:
+        """
+        Cumulative delta bytes since the last snapshot / snapshot bytes.
+        None if unavailable or disabled.
+        """
         if self.circuit_breaker_ratio is None:
             return None
-        snap_p = self._snap_path(meta["latest_snapshot_index"])
-        if not os.path.exists(snap_p):
+        snap_bytes = self.backend.snapshot_size(head.latest_snapshot_index)
+        if not snap_bytes:
             return None
-        try:
-            snap_bytes  = os.path.getsize(snap_p)
-            delta_bytes = len(json.dumps(changes, separators=(",", ":")))
-            return delta_bytes / snap_bytes if snap_bytes else None
-        except OSError:
-            return None
+        return head.delta_bytes_since_snapshot / snap_bytes
 
-    # ── public API ────────────────────────────────────────────
+    # ── replay ────────────────────────────────────────────────
 
-    def init(self, initial_state: dict) -> None:
-        """
-        Create S_0. No-op if S_0 already exists — safe to call on every startup.
-        """
-        if os.path.exists(self._snap_path(0)):
-            return
-        self._save_snapshot(Snapshot(version=0, state=initial_state), 0)
-        self._save_meta(dict(_EMPTY_META))
-        logger.info("Store initialized: S_0 at v0")
-
-    def read(self) -> tuple[dict, int]:
-        """
-        Reconstruct current state.
-        V_curr = V_base + sum(deltas from base+1 to current).
-        Verifies checksums; skips corrupted deltas with a warning.
-
-        Returns (state, current_version).
-        """
-        meta            = self._load_meta()
-        base_version    = meta["latest_snapshot_version"]
-        base_snap_index = meta["latest_snapshot_index"]
-        current_version = meta["current_version"]
-
-        if not os.path.exists(self._snap_path(base_snap_index)):
-            return {}, 0
-
-        state = json.loads(json.dumps(
-            self._load_snapshot(base_snap_index).state
-        ))
-
-        for v in range(base_version + 1, current_version + 1):
-            path = self._delta_path(v)
-            if not os.path.exists(path):
+    def _replay(self, state: dict, after: int, upto: int) -> None:
+        """Apply deltas after < v <= upto onto state, skipping bad ones."""
+        for v, rec in self.backend.iter_deltas(after, upto):
+            if rec is None:
                 logger.warning(f"Missing delta v{v} — run store.recover()")
                 continue
-            delta = self._load_delta(v)
+            if isinstance(rec, CorruptDeltaError):
+                logger.error(f"Unreadable delta v{v} ({rec}) — skipping")
+                continue
+            try:
+                delta = Delta.from_dict(rec)
+            except (KeyError, TypeError) as exc:
+                logger.error(f"Malformed delta v{v} ({exc}) — skipping")
+                continue
             if not delta.verify_checksum():
                 logger.error(f"Checksum mismatch on delta v{v} — skipping")
                 continue
             _apply_delta(state, delta.changes)
 
-        return state, current_version
+    # ── public API ────────────────────────────────────────────
+
+    def init(self, initial_state: dict) -> None:
+        """
+        Create S_0. No-op if the store already exists — safe to call on every startup.
+        """
+        if self.backend.initialize(Snapshot(version=0, state=initial_state).to_dict()):
+            logger.info(f"Store initialized: S_0 at v0 [{self.backend.describe()}]")
+
+    def read(self) -> tuple[dict, int]:
+        """
+        Reconstruct current state.
+        V_curr = V_base + sum(deltas from base+1 to current).
+        Verifies checksums; skips corrupted deltas with an error log.
+
+        Returns (state, current_version).
+        """
+        head = self.backend.head()
+        snap = self.backend.load_snapshot(head.latest_snapshot_index)
+        if snap is None:
+            return {}, 0
+        state = json.loads(json.dumps(snap["state"]))
+        self._replay(state, head.latest_snapshot_version, head.current_version)
+        return state, head.current_version
 
     def read_at(self, target_version: int) -> dict:
         """Reconstruct state at any historical version."""
-        meta = self._load_meta()
-        best_index, best_version = 0, 0
-
-        for i in range(meta["latest_snapshot_index"] + 1):
-            if not os.path.exists(self._snap_path(i)):
-                continue
-            snap = self._load_snapshot(i)
-            if snap.version <= target_version and snap.version >= best_version:
-                best_version = snap.version
-                best_index   = i
-
-        if not os.path.exists(self._snap_path(best_index)):
+        best_index, best_version = None, -1
+        for index, version in self.backend.snapshot_versions():
+            if best_version <= version <= target_version:
+                best_index, best_version = index, version
+        if best_index is None:
             return {}
-
-        state = json.loads(json.dumps(self._load_snapshot(best_index).state))
-        for v in range(best_version + 1, target_version + 1):
-            if os.path.exists(self._delta_path(v)):
-                _apply_delta(state, self._load_delta(v).changes)
+        snap = self.backend.load_snapshot(best_index)
+        if snap is None:
+            return {}
+        state = json.loads(json.dumps(snap["state"]))
+        self._replay(state, best_version, target_version)
         return state
 
     def write(self, agent_id: str, base_version: int,
@@ -281,86 +262,71 @@ class Store:
         """
         Atomic CAS write.
 
-        1. Acquire file lock (cross-process safe).
-        2. Check base_version == current_version (CAS).
-        3. Write delta to shared store + agent local archive.
-        4. Update meta atomically.
-        5. Check hard-cap compaction (snapshot_interval).
-        6. Check circuit-breaker compaction (circuit_breaker_ratio).
-        7. Release lock.
+        1. Backend appends the delta only if base_version is still current.
+        2. On success, keep a copy in the agent's local archive.
+        3. Compact if the hard cap or the circuit breaker is reached.
 
         Returns (success, new_version).
         On conflict: success=False, new_version=current_version (for rebase).
         """
-        with FileLock(self._lock_path()):
-            meta    = self._load_meta()
-            current = meta["current_version"]
+        delta = Delta(version=base_version + 1, base_version=base_version,
+                      changes=changes, agent_id=agent_id,
+                      trigger=trigger, intent=intent)
+        data   = delta.to_dict()
+        nbytes = len(json.dumps(changes, separators=(",", ":")))
 
-            if base_version != current:
-                logger.warning(
-                    f"[{agent_id}] CAS conflict: "
-                    f"expected v{base_version}, current v{current}"
-                )
-                return False, current
-
-            new_version = current + 1
-            delta = Delta(version=new_version, base_version=base_version,
-                          changes=changes, agent_id=agent_id,
-                          trigger=trigger, intent=intent)
-            self._save_delta(delta)
-
-            meta["current_version"]              = new_version
-            meta["total_deltas_since_snapshot"] += 1
-            self._save_meta(meta)
-
-            logger.info(
-                f"[{agent_id}] v{base_version} → v{new_version} "
-                f"changes={list(changes.keys())}"
+        head = self.backend.append(data, nbytes)
+        if head is None:
+            current = self.backend.head().current_version
+            logger.warning(
+                f"[{agent_id}] CAS conflict: "
+                f"expected v{base_version}, current v{current}"
             )
+            return False, current
 
-            # Hard-cap compaction
-            if meta["total_deltas_since_snapshot"] >= self.snapshot_interval:
+        new_version = head.current_version
+        atomic_write_json(self._local_delta(agent_id, new_version), data)
+        logger.info(
+            f"[{agent_id}] v{base_version} → v{new_version} "
+            f"changes={list(changes.keys())}"
+        )
+
+        if head.total_deltas_since_snapshot >= self.snapshot_interval:
+            logger.info(
+                f"[{agent_id}] Hard-cap compaction "
+                f"(count={head.total_deltas_since_snapshot})"
+            )
+            self._compact_at(new_version)
+        else:
+            ratio = self._delta_ratio(head)
+            if ratio is not None and ratio >= self.circuit_breaker_ratio:
                 logger.info(
-                    f"[{agent_id}] Hard-cap compaction "
-                    f"(count={meta['total_deltas_since_snapshot']})"
+                    f"[{agent_id}] Circuit breaker: "
+                    f"delta/snapshot={ratio:.1%} >= "
+                    f"{self.circuit_breaker_ratio:.0%} — compacting"
                 )
-                self._compact(meta, new_version)
+                self._compact_at(new_version)
 
-            # Circuit-breaker compaction
-            else:
-                ratio = self._delta_ratio(changes, meta)
-                if (ratio is not None
-                        and self.circuit_breaker_ratio is not None
-                        and ratio >= self.circuit_breaker_ratio):
-                    logger.warning(
-                        f"[{agent_id}] Circuit breaker: "
-                        f"delta/snapshot={ratio:.1%} >= "
-                        f"{self.circuit_breaker_ratio:.0%} — compacting"
-                    )
-                    self._compact(meta, new_version)
-
-            return True, new_version
+        return True, new_version
 
     def history(self, from_version: int = 0) -> list[dict]:
-        """Return all delta dicts from from_version+1 onwards, in order."""
-        meta    = self._load_meta()
-        current = meta["current_version"]
-        result  = []
-        for v in range(from_version + 1, current + 1):
-            path = self._delta_path(v)
-            if os.path.exists(path):
-                result.append(read_json(path))
-        return result
+        """Return all readable delta dicts from from_version+1 onwards, in order."""
+        current = self.backend.head().current_version
+        return [rec for _, rec in self.backend.iter_deltas(from_version, current)
+                if isinstance(rec, dict)]
 
     def recover(self) -> list[int]:
         """
-        Scan all agent local archives for delta files missing from shared store.
+        Scan all agent local archives for deltas missing from the backend.
+        Only versions that were actually committed (<= current version) are
+        restored; anything newer was never committed and is ignored.
         Checksums are verified before restoring.
         Returns list of recovered version numbers.
         """
         recovered = []
         if not os.path.exists(self.archive_dir):
             return recovered
+        current = self.backend.head().current_version
 
         for agent_id in os.listdir(self.archive_dir):
             agent_dir = os.path.join(self.archive_dir, agent_id)
@@ -369,49 +335,58 @@ class Store:
             for fname in sorted(os.listdir(agent_dir)):
                 if not (fname.startswith("delta_") and fname.endswith(".json")):
                     continue
-                shared = os.path.join(self.state_dir, fname)
-                local  = os.path.join(agent_dir, fname)
-                if os.path.exists(shared):
-                    continue
+                local = os.path.join(agent_dir, fname)
                 try:
                     data = read_json(local)
                     d    = Delta.from_dict(data)
-                    if not d.verify_checksum():
-                        logger.error(
-                            f"Bad checksum on local {fname} [{agent_id}] — skipped"
-                        )
-                        continue
-                    with open(shared, "w") as f:
-                        json.dump(data, f, indent=2)
-                    logger.warning(
-                        f"Recovered v{d.version} from [{agent_id}]"
-                    )
-                    recovered.append(d.version)
                 except Exception as e:
+                    logger.error(f"Unreadable local {fname} [{agent_id}]: {e}")
+                    continue
+                if not d.verify_checksum():
                     logger.error(
-                        f"Recovery failed {fname} [{agent_id}]: {e}"
+                        f"Bad checksum on local {fname} [{agent_id}] — skipped"
                     )
+                    continue
+                if fname != f"delta_{d.version:04d}.json":
+                    logger.error(
+                        f"Local {fname} [{agent_id}] claims v{d.version} — skipped"
+                    )
+                    continue
+                if d.version > current:
+                    logger.info(
+                        f"Local {fname} [{agent_id}] is beyond v{current} "
+                        f"(never committed) — skipped"
+                    )
+                    continue
+                if self.backend.put_delta(data):
+                    logger.warning(f"Recovered v{d.version} from [{agent_id}]")
+                    recovered.append(d.version)
         return recovered
 
-    def compact_now(self) -> None:
-        """Force compaction immediately, regardless of delta count or ratio."""
-        with FileLock(self._lock_path()):
-            meta = self._load_meta()
-            self._compact(meta, meta["current_version"])
+    def compact_now(self) -> int | None:
+        """Snapshot the current version now. Returns the new snapshot index,
+        or None if the latest snapshot is already at the current version."""
+        return self._compact_at(self.backend.head().current_version)
 
     # ── internal ──────────────────────────────────────────────
 
+    def _compact_at(self, at_version: int) -> int | None:
+        """
+        Write a snapshot of the state at `at_version`. Safe without a lock:
+        committed deltas are immutable, and the backend ignores a snapshot
+        that is not newer than its latest one.
+        """
+        state = self.read_at(at_version)
+        index = self.backend.save_snapshot(
+            Snapshot(version=at_version, state=state).to_dict()
+        )
+        if index is not None:
+            logger.info(f"Compacted → S_{index} at v{at_version}")
+        return index
+
     def _compact(self, meta: dict, at_version: int) -> None:
-        """Rebuild full state from scratch and write new snapshot.
-        Called while file lock is held."""
-        state, _ = self.read()
-        new_index = meta["latest_snapshot_index"] + 1
-        self._save_snapshot(Snapshot(version=at_version, state=state), new_index)
-        meta["latest_snapshot_version"]     = at_version
-        meta["latest_snapshot_index"]       = new_index
-        meta["total_deltas_since_snapshot"] = 0
-        self._save_meta(meta)
-        logger.info(f"Compacted → S_{new_index} at v{at_version}")
+        """0.3.x compatibility wrapper."""
+        self._compact_at(at_version)
 
 
 # ── helpers ───────────────────────────────────────────────────
@@ -429,4 +404,5 @@ def _apply_delta(state: dict, changes: dict) -> None:
 
 
 def _now() -> str:
-    return datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    """Local time with its UTC offset, e.g. 2026-04-02T10:00:00-07:00."""
+    return datetime.now().astimezone().isoformat(timespec="seconds")
