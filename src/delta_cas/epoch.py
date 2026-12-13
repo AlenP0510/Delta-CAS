@@ -5,6 +5,11 @@ Epoch-based alignment: every EPOCH_INTERVAL versions all agents pause,
 a new snapshot is compacted, and agents resume from the new base.
 
 Prevents slow agents from lagging arbitrarily behind fast ones.
+
+Scope: the pause uses threading.Event, so it coordinates threads that share
+one EpochCoordinator inside a single process. Agents in other processes are
+not paused (their writes stay correct thanks to CAS; they just are not
+realigned).
 """
 from __future__ import annotations
 
@@ -50,17 +55,10 @@ class EpochCoordinator:
         )
         self._event.clear()
         try:
-            from .storage import FileLock, lock_path
-            with FileLock(lock_path(store.state_dir)):
-                meta = store._load_meta()
-                if meta["current_version"] == current_version:
-                    store._compact(meta, current_version)
-                    meta["epoch"] = meta.get("epoch", 0) + 1
-                    store._save_meta(meta)
-                    logger.info(
-                        f"Epoch {meta['epoch']} complete — "
-                        f"new base S_{meta['latest_snapshot_index']} "
-                        f"at v{current_version}"
-                    )
+            if store.head().current_version == current_version:
+                store._compact_at(current_version)
+                epoch = store.backend.bump_epoch(current_version)
+                if epoch is not None:
+                    logger.info(f"Epoch {epoch} complete — new base at v{current_version}")
         finally:
             self._event.set()

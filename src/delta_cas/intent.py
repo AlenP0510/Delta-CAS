@@ -34,6 +34,17 @@ def intent_is_valid(intent: str) -> bool:
     return not intent.upper().startswith("INVALID")
 
 
+def _check_on_error(on_error: str) -> None:
+    if on_error not in ("allow", "deny"):
+        raise ValueError(f'on_error must be "allow" or "deny", got {on_error!r}')
+
+
+def _on_error_result(on_error: str, agent_id: str, goal: str, exc: Exception) -> str:
+    if on_error == "deny":
+        return f"INVALID: intent check unavailable ({type(exc).__name__})"
+    return f"{agent_id}: {goal}"
+
+
 def noop_intent_fn(agent_id: str, state: dict, goal_description: str) -> str:
     """Always-valid intent function. Use for testing or when no LLM is available."""
     return f"{agent_id}: {goal_description}"
@@ -42,6 +53,7 @@ def noop_intent_fn(agent_id: str, state: dict, goal_description: str) -> str:
 def anthropic_intent_fn(
     model: str = "claude-sonnet-4-20250514",
     api_key: str | None = None,
+    on_error: str = "allow",
 ) -> IntentFn:
     """
     Returns an intent function backed by Anthropic Claude.
@@ -50,11 +62,14 @@ def anthropic_intent_fn(
     ----------
     model   : Anthropic model string
     api_key : API key. Falls back to ANTHROPIC_API_KEY env var.
+    on_error: "allow" (default) treats an LLM failure as valid;
+              "deny" returns INVALID so the agent does not write.
 
     Example
     -------
     agent = MyAgent("id", store, intent_fn=anthropic_intent_fn())
     """
+    _check_on_error(on_error)
     try:
         import anthropic as _anthropic
     except ImportError as exc:
@@ -83,7 +98,7 @@ def anthropic_intent_fn(
             return resp.content[0].text.strip()
         except Exception as exc:
             logger.warning(f"[{agent_id}] anthropic_intent_fn fallback: {exc}")
-            return f"{agent_id}: {goal_description}"
+            return _on_error_result(on_error, agent_id, goal_description, exc)
 
     return _fn
 
@@ -92,6 +107,7 @@ def openai_intent_fn(
     model: str = "gpt-4o-mini",
     api_key: str | None = None,
     base_url: str | None = None,
+    on_error: str = "allow",
 ) -> IntentFn:
     """
     Returns an intent function backed by OpenAI or any compatible API
@@ -102,6 +118,8 @@ def openai_intent_fn(
     model    : model string
     api_key  : API key. Falls back to OPENAI_API_KEY env var.
     base_url : override for compatible APIs, e.g. https://api.deepseek.com
+    on_error : "allow" (default) treats an LLM failure as valid;
+               "deny" returns INVALID so the agent does not write.
 
     Example — DeepSeek
     ------------------
@@ -111,6 +129,7 @@ def openai_intent_fn(
         base_url="https://api.deepseek.com",
     ))
     """
+    _check_on_error(on_error)
     try:
         import openai as _openai
     except ImportError as exc:
@@ -146,6 +165,6 @@ def openai_intent_fn(
             return resp.choices[0].message.content.strip()
         except Exception as exc:
             logger.warning(f"[{agent_id}] openai_intent_fn fallback: {exc}")
-            return f"{agent_id}: {goal_description}"
+            return _on_error_result(on_error, agent_id, goal_description, exc)
 
     return _fn

@@ -40,6 +40,7 @@ from .action  import (
     PENDING, CLAIMED, SUCCESS, FAILED,
     action_changes,
     find_duplicate_action,
+    find_actions_by_key,
     list_actions,
     make_action_id,
     is_action_timed_out,
@@ -48,8 +49,9 @@ from .action  import (
     ActionAwareMixin,
 )
 from .storage import FileLock, ensure_dirs
+from .backends import Backend, Head, FileBackend, SQLiteBackend
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 __author__  = "Alen Pu"
 __license__ = "MIT"
 
@@ -65,9 +67,11 @@ __all__ = [
     "anthropic_intent_fn", "openai_intent_fn",
     # Action layer
     "PENDING", "CLAIMED", "SUCCESS", "FAILED",
-    "action_changes", "find_duplicate_action", "list_actions",
+    "action_changes", "find_duplicate_action", "find_actions_by_key", "list_actions",
     "make_action_id", "is_action_timed_out", "is_claim_expired",
     "Executor", "ActionAwareMixin",
+    # Backends
+    "Backend", "Head", "FileBackend", "SQLiteBackend",
     # Storage
     "FileLock", "ensure_dirs",
     # Meta

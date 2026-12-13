@@ -27,6 +27,7 @@ from datetime import datetime
 from .core import Delta, Store
 from .epoch import EpochCoordinator
 from .intent import IntentFn, intent_is_valid, noop_intent_fn
+from .backends.base import CorruptDeltaError
 from .storage import local_agent_dir, ensure_dirs
 
 logger = logging.getLogger(__name__)
@@ -84,6 +85,9 @@ class Agent:
     def _committed_marker(self, version: int) -> str:
         return os.path.join(self._local_dir, f"wal_{version:04d}.committed")
 
+    def _aborted_marker(self, version: int) -> str:
+        return os.path.join(self._local_dir, f"wal_{version:04d}.aborted")
+
     def _stash_path(self, base_version: int) -> str:
         return os.path.join(self._local_dir, f"stash_{base_version:04d}.json")
 
@@ -96,6 +100,11 @@ class Agent:
         with open(self._committed_marker(version), "w") as f:
             f.write(_now())
 
+    def _abort_wal(self, version: int, reason: str) -> None:
+        """Mark a WAL entry as never committed, so recovery stops revisiting it."""
+        with open(self._aborted_marker(version), "w") as f:
+            f.write(f"{_now()} {reason}")
+
     def _stash_delta(self, delta: Delta, reason: str = "cas_conflict") -> None:
         with open(self._stash_path(delta.base_version), "w") as f:
             json.dump({**delta.to_dict(), "stash_reason": reason}, f, indent=2)
@@ -105,49 +114,82 @@ class Agent:
         )
 
     def uncommitted_wal(self) -> list[Delta]:
-        """Return WAL entries without a .committed marker."""
+        """Return WAL entries with neither a .committed nor an .aborted marker."""
         pending = []
-        for fname in sorted(os.listdir(self._local_dir)):
+        for fname in os.listdir(self._local_dir):
             if not (fname.startswith("wal_") and fname.endswith(".json")):
                 continue
             try:
-                version = int(fname[4:8])
+                version = int(fname[len("wal_"):-len(".json")])
             except ValueError:
                 continue
-            if not os.path.exists(self._committed_marker(version)):
+            if (os.path.exists(self._committed_marker(version))
+                    or os.path.exists(self._aborted_marker(version))):
+                continue
+            try:
                 with open(os.path.join(self._local_dir, fname)) as f:
                     pending.append(Delta.from_dict(json.load(f)))
-        return pending
+            except (ValueError, KeyError) as exc:
+                logger.error(f"[{self.agent_id}] Unreadable WAL {fname}: {exc}")
+                self._abort_wal(version, "unreadable")
+        return sorted(pending, key=lambda d: d.version)
 
     def restore_wal_to_store(self, delta: Delta) -> bool:
-        """Copy WAL entry to shared store if missing. Returns True if now present."""
-        shared_path = self.store._delta_path(delta.version)
-        wal_path    = self._wal_path(delta.version)
+        """
+        Resolve one uncommitted WAL entry after a crash.
 
-        if os.path.exists(shared_path):
-            try:
-                with open(shared_path) as f:
-                    data = json.load(f)
-                if data.get("checksum") != delta.checksum:
-                    logger.error(
-                        f"[{self.agent_id}] WAL v{delta.version} "
-                        f"checksum mismatch with shared store"
-                    )
-            except Exception:
-                pass
-            self._commit_wal(delta.version)
-            return True
+        * version <= current and shared copy matches   → it was committed; mark it.
+        * version <= current and shared copy missing    → restore it from the WAL.
+        * version <= current and shared copy differs    → our CAS lost the race; abort.
+        * version >  current                            → the CAS never happened; abort.
+          (It is NOT replayed: the next run() recomputes from fresh state, so
+          replaying would apply the same intent twice.)
 
-        if not os.path.exists(wal_path):
-            logger.error(
-                f"[{self.agent_id}] WAL file missing for v{delta.version}"
+        Returns True if the entry is now part of the shared history.
+        """
+        current = self.store.head().current_version
+
+        if delta.version > current:
+            self._abort_wal(delta.version, f"never committed (current v{current})")
+            logger.info(
+                f"[{self.agent_id}] WAL v{delta.version} was never committed — discarded"
             )
             return False
 
-        with open(wal_path) as f:
-            wal_data = json.load(f)
-        with open(shared_path, "w") as f:
-            json.dump(wal_data, f, indent=2)
+        try:
+            shared = self.store.backend.get_delta(delta.version)
+        except CorruptDeltaError:
+            shared = None          # unreadable — restore ours below if it was ours
+        if shared is not None:
+            if shared.get("checksum") == delta.checksum:
+                self._commit_wal(delta.version)
+                return True
+            self._abort_wal(delta.version, "another agent won this version")
+            logger.info(
+                f"[{self.agent_id}] WAL v{delta.version} lost a CAS race — discarded"
+            )
+            return False
+
+        if not delta.verify_checksum():
+            logger.error(f"[{self.agent_id}] WAL v{delta.version} checksum invalid")
+            self._abort_wal(delta.version, "bad checksum")
+            return False
+
+        # Make sure this version really was ours: the local archive copy is
+        # written only after our CAS append succeeded.
+        local_copy = self.store._local_delta(self.agent_id, delta.version)
+        try:
+            with open(local_copy) as f:
+                archived = json.load(f)
+        except (OSError, ValueError):
+            archived = None
+        if not archived or archived.get("checksum") != delta.checksum:
+            self._abort_wal(delta.version, "no matching archive copy")
+            return False
+
+        if not self.store.backend.put_delta(archived):
+            logger.error(f"[{self.agent_id}] Backend refused to restore v{delta.version}")
+            return False
         self._commit_wal(delta.version)
         logger.warning(
             f"[{self.agent_id}] Restored delta v{delta.version} from WAL"
@@ -282,4 +324,5 @@ class Agent:
 
 
 def _now() -> str:
-    return datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    """Local time with its UTC offset, e.g. 2026-04-02T10:00:00-07:00."""
+    return datetime.now().astimezone().isoformat(timespec="seconds")

@@ -1,21 +1,37 @@
+# Secrets — never commit
+keys.txt
+*.key
+.env
+.env.*
+
+# Python
 __pycache__/
 *.py[cod]
 *$py.class
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.coverage
+htmlcov/
 
-
+# Virtual environments
 .venv/
 venv/
 ENV/
 
-
-dist/
-build/
-*.egg-info/
-
-
-.DS_Store
-
-
-*.log
+# Runtime state written by agents and examples
 state/
 local_archive/
+tmp_state/
+tmp_archive/
+*.db
+*.db-wal
+*.db-shm
+*.lock
+*.log
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store

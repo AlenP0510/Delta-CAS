@@ -1,0 +1,14 @@
+# Source distribution contents: the library, its tests and examples, docs.
+include README.md LICENSE pyproject.toml
+recursive-include src/delta_cas *.py
+recursive-include tests *.py
+recursive-include examples *.py
+
+# Personal agents and their data are not part of the package.
+prune EmailCheck_Agent
+prune Host_Agent
+prune Robot
+prune venv
+prune .venv
+prune .idea
+global-exclude keys.txt *.key .env *.pyc .DS_Store *.lock *.db
